@@ -51,7 +51,19 @@ static FSInfo myfsInfo;                // preenchido em installMyFS()
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
 int myFSIsIdle (Disk *d) {
-	return 0;
+	// Se o disco passado como parametro nao for o mesmo que esta montado
+	// não é possível considerar o sistema de arquivos ocioso
+	if (d != mountedDisk)
+		return 0;
+
+	// Checar se há algum descritor de arquivo em uso
+	for (int i = 1; i <= MAX_FDS; i++) {
+		if (files[i].used) {
+			return 0;
+		}
+	}
+
+	return 1;
 }
 
 //Funcao para formatacao de um disco com o novo sistema de arquivos
