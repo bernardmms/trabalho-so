@@ -71,7 +71,90 @@ int myFSIsIdle (Disk *d) {
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
 //retorna -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
-	return -1;
+	if (blockSize < 512 || blockSize % 512 != 0) {
+		return -1; // Tamanho de bloco inválido
+	}
+
+	int totalSectors = diskGetNumSectors(d);
+	int sectorsPerBlock = blockSize / 512;
+
+	// i-nodes: 10% dos setores apos os 2 primeiros (0 = superbloco, 1 = reservado); minimo 1
+	int inodeSectors = (totalSectors - 2) / 10;
+	if (inodeSectors < 1) inodeSectors = 1;
+	
+	// Desconta setor 0 (superbloco), setor 1 (reservado) e a area de i-nodes
+	int dataSectors = totalSectors - inodeSectors - 2;
+	int totalBlocks = dataSectors / sectorsPerBlock;
+
+	// Precisa de 1 bloco sentinela (endereco 0) + pelo menos 1 bloco util
+	if (totalBlocks < 2) {
+		return -1;
+	}
+
+	// Maior endereco de bloco valido (1..numBlocks); o endereco 0 e sentinela do inode.c
+	int numBlocks = totalBlocks - 1;
+	// 2 = superbloco (setor 0) + setor reservado (1), seguidos da area de i-nodes
+	int firstDataSector = inodeSectors + 2;
+
+	// ==================================================================
+	// Formatação do disco com o MyFS (inicialização do superbloco, etc.)
+	// ==================================================================
+	
+	
+	/* SUPERBLOCO */
+	sb.magic = MYFS_MAGIC;
+	sb.blockSize = blockSize;
+	sb.inodeSectors = inodeSectors;
+	sb.firstDataSector = firstDataSector;
+	sb.numBlocks = 	numBlocks;
+	sb.nextFreeBlock = 1;
+
+	/* i-nodes */
+	// Inicializa a área de i-nodes com zeros
+	for (int n = 1; n <= inodeSectors * inodeNumInodesPerSector(); n++) {
+    	Inode *i = inodeCreate(n, d);
+    	if (!i) return -1;
+    	free(i);
+	}
+
+	// Inicializa o i-node do diretório raiz (i-node 1)
+	Inode *root = inodeCreate(MYFS_ROOT_INODE, d);
+	if (!root) {
+		return -1; // Falha ao criar o i-node do diretório raiz
+	}
+	inodeSetFileType(root, FILETYPE_DIR);
+	inodeSetFileSize(root, 0); // tamanho inicial 0 bytes
+	inodeSetRefCount(root, 1); // contador de referências inicial 1
+	inodeSetPermission(root, 0777);
+	// aloca o primeiro bloco de dados para o diretório raiz
+	if (inodeAddBlock(root, sb.nextFreeBlock) < 0) { free(root); return -1; }
+	sb.nextFreeBlock++; // próximo bloco livre após o bloco do diretório raiz
+
+	// NOTA: os setters precisam vir ANTES de inodeAddBlock, porque e ele quem
+	// salva o i-node no disco; se a alocacao viesse primeiro, o i-node seria
+	// persistido com atributos vazios e os setters seguintes ficariam so em
+	// memoria. O contador nextFreeBlock avanca depois que o bloco 1 e
+	// efetivamente entregue a raiz;
+
+
+	// Serialização e gravação do superbloco no setor 0 do disco
+	unsigned char sector[DISK_SECTORDATASIZE];   // 512 bytes
+
+	memset(sector, 0, sizeof(sector));  // inicializa o setor com zeros
+
+	ul2char(sb.magic,           &sector[0]);
+	ul2char(sb.blockSize,       &sector[4]);
+	ul2char(sb.inodeSectors,    &sector[8]);
+	ul2char(sb.firstDataSector, &sector[12]);
+	ul2char(sb.numBlocks,       &sector[16]);
+	ul2char(sb.nextFreeBlock,   &sector[20]);
+
+	if (diskWriteSector(d, 0, sector) < 0)
+		return -1;
+
+
+	
+	return numBlocks;
 }
 
 //Funcao para montagem/desmontagem do sistema de arquivos, se possível.
