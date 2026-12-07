@@ -117,6 +117,10 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     	free(i);
 	}
 
+	// NOTA: inicialmente, a alocação de i-nodes acima era feita com offset
+	// manual dos dois primeiros setores (0 e 1), mas isso não é necessário, pois o
+	// inodeCreate() já trata o offset do setor reservado (setor 1) internamente, e o setor 0 é o superbloco.
+
 	// Inicializa o i-node do diretório raiz (i-node 1)
 	Inode *root = inodeCreate(MYFS_ROOT_INODE, d);
 	if (!root) {
@@ -163,6 +167,46 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 //de gravacao devem ser persistidos no disco. Retorna um positivo se a
 //montagem ou desmontagem foi bem sucedida ou, caso contrario, 0.
 int myFSxMount (Disk *d, int x) {
+	unsigned char sector[DISK_SECTORDATASIZE];   // 512 bytes
+	if (x == 1) {
+		// Montagem do MyFS
+		if (diskReadSector(d, 0, sector) < 0)
+			return 0; // falha ao ler o superbloco
+
+		// Desserialização do superbloco no setor 0 do disco
+		char2ul(&sector[0], &sb.magic);
+		char2ul(&sector[4], &sb.blockSize);
+		char2ul(&sector[8], &sb.inodeSectors);
+		char2ul(&sector[12], &sb.firstDataSector);
+		char2ul(&sector[16], &sb.numBlocks);
+		char2ul(&sector[20], &sb.nextFreeBlock);
+
+		// verificações de consistência
+		if (sb.magic != MYFS_MAGIC)
+			return 0; // magic number inválido
+		if (sb.blockSize < 512 || sb.blockSize % 512 != 0)
+			return 0; // tamanho de bloco inválido
+		if (sb.inodeSectors < 1)
+			return 0; // número de setores de i-nodes inválido
+		if (sb.firstDataSector < 2 + sb.inodeSectors)
+			return 0; // primeiro setor de dados inválido
+		if (sb.numBlocks < 1)
+			return 0; // número de blocos inválido
+
+		mountedDisk = d;
+		fsMounted = 1;
+
+		return 1;
+	} else if (x == 0) {
+		// Desmontagem do MyFS
+		mountedDisk = NULL;
+		fsMounted = 0;
+
+		return 1;
+	} else {
+		return 0; // valor de x inválido
+	}
+
 	return 0;
 }
 
