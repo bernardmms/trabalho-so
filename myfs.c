@@ -64,6 +64,22 @@ int myFSIsIdle (Disk *d) {
 	return 1;
 }
 
+//Funcao interna que serializa o superbloco em memoria e o grava no setor 0 do
+//disco. Retorna 0 se bem sucedido ou -1, caso contrario.
+static int superblockSave (Disk *d) {
+	unsigned char sector[DISK_SECTORDATASIZE];   // 512 bytes
+
+	memset(sector, 0, sizeof(sector));  // inicializa o setor com zeros
+
+	ul2char(sb.magic,           &sector[0]);
+	ul2char(sb.blockSize,       &sector[4]);
+	ul2char(sb.inodeSectors,    &sector[8]);
+	ul2char(sb.numBlocks,       &sector[12]);
+	ul2char(sb.nextFreeBlock,   &sector[16]);
+
+	return diskWriteSector(d, 0, sector);
+}
+
 //Funcao para formatacao de um disco com o novo sistema de arquivos
 //com tamanho de blocos igual a blockSize. Retorna o numero total de
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
@@ -106,7 +122,8 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 
 	/* i-nodes */
 	// Inicializa a área de i-nodes com zeros
-	for (int n = 1; n <= (int)(inodeSectors * inodeNumInodesPerSector()); n++) {
+	unsigned int maxInodes = inodeSectors * inodeNumInodesPerSector();
+	for (unsigned int n = 1; n <= maxInodes; n++) {
     	Inode *i = inodeCreate(n, d);
     	if (!i) return -1;
     	free(i);
@@ -135,17 +152,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 	free(root);
 
 	// Serialização e gravação do superbloco no setor 0 do disco
-	unsigned char sector[DISK_SECTORDATASIZE];   // 512 bytes
-
-	memset(sector, 0, sizeof(sector));  // inicializa o setor com zeros
-
-	ul2char(sb.magic,           &sector[0]);
-	ul2char(sb.blockSize,       &sector[4]);
-	ul2char(sb.inodeSectors,    &sector[8]);
-	ul2char(sb.numBlocks,       &sector[12]);
-	ul2char(sb.nextFreeBlock,   &sector[16]);
-
-	if (diskWriteSector(d, 0, sector) < 0)
+	if (superblockSave(d) < 0)
 		return -1;
 
 
@@ -175,18 +182,47 @@ int myFSxMount (Disk *d, int x) {
 		// verificações de consistência
 		if (sb.magic != MYFS_MAGIC)
 			return 0; // magic number inválido
+		if (sb.blockSize < 512 || sb.blockSize % 512 != 0)
+			return 0; // tamanho de bloco inválido
 
 		mountedDisk = d;
 
 		return 1;
 	} else if (x == 0) {
 		// Desmontagem do MyFS
+		// O superbloco pode ter mudado em memoria (nextFreeBlock), por isso e'
+		// persistido antes de esquecer o disco
+		if (superblockSave(d) < 0)
+			return 0; // falha ao gravar o superbloco
+
 		mountedDisk = NULL;
 
 		return 1;
 	} else {
 		return 0; // valor de x inválido
 	}
+}
+
+//Funcao interna que procura um i-node livre a partir do numero 2 (a raiz nunca
+//e' candidata). O criterio e' o tipo de arquivo: inodeClear() zera todos os
+//itens, entao tipo 0 significa i-node nunca usado. Nao usar inodeFindFreeInode()
+//da biblioteca: ela considera livre o i-node com endereco de bloco 0 == 0, o que
+//confunde i-node vazio (raiz e arquivos recem-criados) com i-node disponivel.
+//Retorna o numero do i-node encontrado ou 0 se a area estiver cheia.
+static unsigned int allocInode (Disk *d) {
+	unsigned int maxInodes = sb.inodeSectors * inodeNumInodesPerSector();
+
+	for (unsigned int n = 2; n <= maxInodes; n++) {
+		Inode *i = inodeLoad(n, d);
+		if (!i) return 0;
+		if (inodeGetFileType(i) == 0) {
+			free(i);
+			return n;
+		}
+		free(i);
+	}
+
+	return 0;
 }
 
 //Funcao para abertura de um arquivo, a partir do caminho especificado
