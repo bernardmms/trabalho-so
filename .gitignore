@@ -1,0 +1,5 @@
+# Ignora tudo o que estiver na raiz do repositorio...
+/*
+# ...exceto o entregavel e este proprio .gitignore
+!/myfs.c
+!/.gitignore
