@@ -21,6 +21,8 @@
 #define MYFS_FSID       1            // ID do MyFS junto ao VFS (menu: Filesystem ID)
 #define MYFS_FSNAME     "MyFS"       // nome exibido por vfsDumpFSInfo()
 #define MYFS_ROOT_INODE 1u           // i-node reservado para o diretorio raiz
+#define MYFS_MAXNAME    123          // nome do arquivo: 124 bytes da DirEntry - '\0'
+#define MYFS_MAXBLOCK   4096         // maior bloco aceito: tamanho do vetor de bloco
 
 // Estrutura de dados do superbloco do MyFS
 // O primeiro setor da area de dados não é gravado: é sempre inodeSectors + 2
@@ -38,6 +40,16 @@ typedef struct {
 	unsigned int inum;             // numero do i-node do arquivo
 	unsigned int pos;              // cursor atual, em bytes
 } OpenFile;
+
+//Entrada de diretorio de tamanho fixo: 128 bytes, sendo 4 de numero de i-node
+//e 124 de nome. O nome fica portanto limitado a 123 caracteres (124 menos o
+//'\0'). Entradas de tamanho fixo com o numero do i-node, conforme Tanenbaum.
+//O livro exemplifica com 255 caracteres por nome, mas 124 ja cobre o escopo do TP e
+//permite 4 entradas por bloco de 512 bytes
+typedef struct {
+	unsigned int inum;             // 0 = entrada vazia
+	char name[MYFS_MAXNAME + 1];   // ate 123 caracteres + '\0'
+} DirEntry;                        // 128 bytes
 
 static Superblock sb;                  // copia em memoria do superbloco
 static Disk *mountedDisk = NULL;       // disco montado como raiz
@@ -85,8 +97,8 @@ static int superblockSave (Disk *d) {
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
 //retorna -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
-	if (blockSize < 512 || blockSize % 512 != 0) {
-		return -1; // Tamanho de bloco inválido
+	if (blockSize < 512 || blockSize % 512 != 0 || blockSize > MYFS_MAXBLOCK) {
+		return -1; // Tamanho de bloco inválido (ou maior que o vetor de bloco)
 	}
 
 	int totalSectors = diskGetNumSectors(d);
@@ -182,7 +194,8 @@ int myFSxMount (Disk *d, int x) {
 		// verificações de consistência
 		if (sb.magic != MYFS_MAGIC)
 			return 0; // magic number inválido
-		if (sb.blockSize < 512 || sb.blockSize % 512 != 0)
+		if (sb.blockSize < 512 || sb.blockSize % 512 != 0 ||
+		    sb.blockSize > MYFS_MAXBLOCK)
 			return 0; // tamanho de bloco inválido
 
 		mountedDisk = d;
@@ -265,14 +278,243 @@ static unsigned int allocInode (Disk *d) {
 	return 0;
 }
 
+//Funcao interna que le a entrada de indice entryIndex do diretorio raiz para
+//*e. Retorna 1 se leu a entrada ou 0 se nao foi possivel ler o bloco.
+static int dirReadEntry (Disk *d, unsigned int entryIndex, DirEntry *e) {
+	unsigned char block[MYFS_MAXBLOCK];
+	unsigned int entriesPerBlock;
+	unsigned int blockIndex;
+	unsigned int start;
+	unsigned int blockAddr;
+	Inode *root;
+
+	// Quantas entradas cabem em um bloco e onde a entrada comeca dentro dele
+	entriesPerBlock = sb.blockSize / sizeof(DirEntry);
+	blockIndex = entryIndex / entriesPerBlock;
+	start = (entryIndex % entriesPerBlock) * sizeof(DirEntry);
+
+	// Carrega o i-node do diretorio para descobrir o endereco do bloco
+	root = inodeLoad(MYFS_ROOT_INODE, d);
+	if (!root) {
+		return 0;
+	}
+	blockAddr = inodeGetBlockAddr(root, blockIndex);
+	free(root);
+
+	// Le o bloco inteiro e copia so a entrada pedida
+	if (blockRead(d, blockAddr, block) < 0) {
+		return 0;
+	}
+	memcpy(e, &block[start], sizeof(DirEntry));
+
+	return 1;
+}
+
+//Funcao interna que procura a entrada 'name' no diretorio raiz. Retorna o
+//numero do i-node da entrada encontrada, ou 0 se ela nao existe. A comparacao
+//usa strncmp porque o nome gravado pode nao ter '\0' se ocupou os 123
+//caracteres todos.
+static unsigned int dirFind (Disk *d, const char *name) {
+	unsigned int totalEntries;
+	unsigned int entryIndex;
+	DirEntry entry;
+	Inode *root;
+
+	// Quantas entradas o diretorio tem hoje
+	root = inodeLoad(MYFS_ROOT_INODE, d);
+	if (!root) {
+		return 0;
+	}
+	totalEntries = inodeGetFileSize(root) / sizeof(DirEntry);
+	free(root);
+
+	// Percorre as entradas comparando o nome
+	for (entryIndex = 0; entryIndex < totalEntries; entryIndex++) {
+		if (dirReadEntry(d, entryIndex, &entry) == 0) {
+			return 0;
+		}
+		if (entry.inum != 0 && strncmp(entry.name, name, MYFS_MAXNAME) == 0) {
+			return entry.inum;
+		}
+	}
+
+	return 0;
+}
+
+//Funcao interna que grava a entrada (name, inum) no diretorio raiz, usando o
+//primeiro slot vazio e alocando um bloco novo quando necessario. Retorna 0 se
+//bem sucedido ou -1, caso contrario.
+static int dirAppend (Disk *d, const char *name, unsigned int inum) {
+	unsigned char block[MYFS_MAXBLOCK];
+	unsigned int entriesPerBlock;
+	unsigned int dirSize;
+	unsigned int totalEntries;
+	unsigned int totalBlocks;
+	unsigned int entryIndex;
+	unsigned int blockIndex;
+	unsigned int entryOffset;
+	unsigned int blockAddr;
+	unsigned int newSize;
+	int newBlock;
+	DirEntry entry;
+	Inode *root;
+
+	entriesPerBlock = sb.blockSize / sizeof(DirEntry);
+
+	// Carrega o i-node do diretorio raiz
+	root = inodeLoad(MYFS_ROOT_INODE, d);
+	if (!root) {
+		return -1;
+	}
+	dirSize = inodeGetFileSize(root);
+	totalEntries = dirSize / sizeof(DirEntry);
+
+	// Quantos blocos o diretorio ocupa hoje
+	totalBlocks = dirSize / sb.blockSize;
+	if (dirSize % sb.blockSize != 0) {
+		totalBlocks = totalBlocks + 1;
+	}
+
+	// Procura o primeiro slot vazio; se nao houver, a entrada vai para o fim
+	for (entryIndex = 0; entryIndex < totalEntries; entryIndex++) {
+		if (dirReadEntry(d, entryIndex, &entry) == 0) {
+			free(root);
+			return -1;
+		}
+		if (entry.inum == 0) {
+			break;
+		}
+	}
+
+	// Onde a entrada comeca dentro do bloco
+	blockIndex = entryIndex / entriesPerBlock;
+	entryOffset = (entryIndex % entriesPerBlock) * sizeof(DirEntry);
+
+	// Se a entrada cai em um bloco que o diretorio ainda nao tem, aloca um novo
+	newBlock = 0;
+	if (blockIndex >= totalBlocks) {
+		blockAddr = allocBlock();
+		if (blockAddr == 0) {
+			free(root);
+			return -1;
+		}
+		if (inodeAddBlock(root, blockAddr) < 0) {
+			free(root);
+			return -1;
+		}
+		newBlock = 1;
+	} else {
+		blockAddr = inodeGetBlockAddr(root, blockIndex);
+	}
+
+	// Bloco novo vem com o conteudo do format de baixo nivel (0x20), nao com zeros
+	if (newBlock) {
+		memset(block, 0, sb.blockSize);
+	} else {
+		if (blockRead(d, blockAddr, block) < 0) {
+			free(root);
+			return -1;
+		}
+	}
+
+	// Monta a entrada e grava o bloco de volta
+	memset(&entry, 0, sizeof(entry));
+	entry.inum = inum;
+	strncpy(entry.name, name, MYFS_MAXNAME);
+	memcpy(&block[entryOffset], &entry, sizeof(entry));
+
+	if (blockWrite(d, blockAddr, block) < 0) {
+		free(root);
+		return -1;
+	}
+
+	// O tamanho do diretorio cresce apenas quando a entrada e' a ultima
+	newSize = (entryIndex + 1) * sizeof(DirEntry);
+	if (newSize > dirSize) {
+		inodeSetFileSize(root, newSize);
+		if (inodeSave(root) < 0) {
+			free(root);
+			return -1;
+		}
+	}
+
+	free(root);
+	return 0;
+}
+
 //Funcao para abertura de um arquivo, a partir do caminho especificado
 //em path, no disco montado especificado em d, no modo Read/Write,
 //criando o arquivo se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
 int myFSOpen (Disk *d, const char *path) {
-	return -1;
+	const char *name;
+	unsigned int inum;
+	int fd;
+	Inode *i;
+
+	if (!mountedDisk || !path) {
+		return -1;
+	}
+
+	// So existe o diretorio raiz: aceita "nome" ou "/nome", nunca "a/b"
+	name = path;
+	if (path[0] == '/') {
+		name = path + 1;
+	}
+	if (name[0] == '\0' || strchr(name, '/') != NULL) {
+		return -1;
+	}
+	if (strlen(name) > MYFS_MAXNAME) {
+		return -1;
+	}
+
+	// Procura um descritor livre (0 nao e' valido: fds comecam em 1)
+	for (fd = 1; fd <= MAX_FDS; fd++) {
+		if (!files[fd].used) {
+			break;
+		}
+	}
+	if (fd > MAX_FDS) {
+		return -1;
+	}
+
+	// Se o arquivo ja existe, usa o i-node dele
+	inum = dirFind(d, name);
+
+	// Se nao existe, cria o i-node e depois a entrada no diretorio
+	if (inum == 0) {
+		inum = allocInode(d);
+		if (inum == 0) {
+			return -1;
+		}
+
+		i = inodeCreate(inum, d);
+		if (!i) {
+			return -1;
+		}
+		inodeSetFileType(i, FILETYPE_REGULAR);
+		inodeSetFileSize(i, 0); // sem blocos: o primeiro write aloca
+		inodeSetRefCount(i, 1);
+		inodeSetPermission(i, 0777);
+		// inodeSet* so alteram a copia em memoria, o save e' explicito
+		if (inodeSave(i) < 0) {
+			free(i);
+			return -1;
+		}
+		free(i);
+
+		if (dirAppend(d, name, inum) < 0) {
+			return -1;
+		}
+	}
+
+	files[fd].used = 1;
+	files[fd].inum = inum;
+	files[fd].pos = 0;
+
+	return fd;
 }
-	
+
 //Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
 //existente. Os dados devem ser lidos a partir da posicao atual do cursor
 //e copiados para buf. Terao tamanho maximo de nbytes. Ao fim, o cursor
