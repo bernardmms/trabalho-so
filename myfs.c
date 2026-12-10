@@ -203,6 +203,46 @@ int myFSxMount (Disk *d, int x) {
 	}
 }
 
+//Funcao interna que le um bloco de dados do disco para buf. O buffer precisa
+//ter sb.blockSize bytes, pois um bloco pode ocupar varios setores de 512.
+//O primeiro setor do bloco e' 2 (superbloco e setor reservado) + area de
+//i-nodes + bloco * setoresPorBloco. O endereco 0 nunca chega aqui: e' a
+//sentinela de "sem bloco" do inode.c. Retorna 0 ou -1 em caso de erro.
+static int blockRead (Disk *d, unsigned int block, unsigned char *buf) {
+	unsigned int spb = sb.blockSize / DISK_SECTORDATASIZE;
+	unsigned long base = 2 + sb.inodeSectors + (unsigned long) block * spb;
+
+	for (unsigned int s = 0; s < spb; s++)
+		if (diskReadSector(d, base + s, buf + s * DISK_SECTORDATASIZE) < 0)
+			return -1;
+
+	return 0;
+}
+
+//Funcao interna que grava buf no bloco de dados indicado. Mesma conta de
+//endereco da blockRead(). Retorna 0 se bem sucedido ou -1, caso contrario.
+static int blockWrite (Disk *d, unsigned int block, unsigned char *buf) {
+	unsigned int spb = sb.blockSize / DISK_SECTORDATASIZE;
+	unsigned long base = 2 + sb.inodeSectors + (unsigned long) block * spb;
+
+	for (unsigned int s = 0; s < spb; s++)
+		if (diskWriteSector(d, base + s, buf + s * DISK_SECTORDATASIZE) < 0)
+			return -1;
+
+	return 0;
+}
+
+//Funcao interna que aloca o proximo bloco de dados livre. Como o endereco 0 e'
+//sentinela, a area comeca no bloco 1. Nao ha bitmap nem liberacao (unlink nao
+//faz parte do escopo), entao o alocador apenas avanca nextFreeBlock, que e'
+//persistido no unmount. Retorna o bloco alocado ou 0 se a area estiver cheia.
+static unsigned int allocBlock (void) {
+	if (sb.nextFreeBlock > sb.numBlocks)
+		return 0;
+
+	return sb.nextFreeBlock++;
+}
+
 //Funcao interna que procura um i-node livre a partir do numero 2 (a raiz nunca
 //e' candidata). O criterio e' o tipo de arquivo: inodeClear() zera todos os
 //itens, entao tipo 0 significa i-node nunca usado. Nao usar inodeFindFreeInode()
