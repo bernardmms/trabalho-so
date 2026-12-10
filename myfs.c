@@ -23,11 +23,11 @@
 #define MYFS_ROOT_INODE 1u           // i-node reservado para o diretorio raiz
 
 // Estrutura de dados do superbloco do MyFS
+// O primeiro setor da area de dados não é gravado: é sempre inodeSectors + 2
 typedef struct {
 	unsigned int magic;            // MYFS_MAGIC
 	unsigned int blockSize;        // tamanho do bloco em bytes (multiplo de 512)
 	unsigned int inodeSectors;     // numero de setores da area de i-nodes
-	unsigned int firstDataSector;  // primeiro setor da area de dados
 	unsigned int numBlocks;        // blocos de dados disponiveis
 	unsigned int nextFreeBlock;    // proximo endereco de bloco a alocar
 } Superblock;
@@ -35,14 +35,12 @@ typedef struct {
 // Estrutura de dados para representar um arquivo aberto no MyFS
 typedef struct {
 	int used;                      // 0 = livre, 1 = em uso
-	Disk *d;                       // disco ao qual o arquivo pertence
 	unsigned int inum;             // numero do i-node do arquivo
 	unsigned int pos;              // cursor atual, em bytes
 } OpenFile;
 
 static Superblock sb;                  // copia em memoria do superbloco
 static Disk *mountedDisk = NULL;       // disco montado como raiz
-static int fsMounted = 0;              // 1 se o MyFS esta montado
 static OpenFile files[MAX_FDS + 1];    // tabela de descritores (indice = fd)
 static FSInfo myfsInfo;                // preenchido em installMyFS()
 
@@ -93,8 +91,6 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 
 	// Maior endereco de bloco valido (1..numBlocks); o endereco 0 e sentinela do inode.c
 	int numBlocks = totalBlocks - 1;
-	// 2 = superbloco (setor 0) + setor reservado (1), seguidos da area de i-nodes
-	int firstDataSector = inodeSectors + 2;
 
 	// ==================================================================
 	// Formatação do disco com o MyFS (inicialização do superbloco, etc.)
@@ -105,13 +101,12 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 	sb.magic = MYFS_MAGIC;
 	sb.blockSize = blockSize;
 	sb.inodeSectors = inodeSectors;
-	sb.firstDataSector = firstDataSector;
 	sb.numBlocks = 	numBlocks;
 	sb.nextFreeBlock = 1;
 
 	/* i-nodes */
 	// Inicializa a área de i-nodes com zeros
-	for (int n = 1; n <= inodeSectors * inodeNumInodesPerSector(); n++) {
+	for (int n = 1; n <= (int)(inodeSectors * inodeNumInodesPerSector()); n++) {
     	Inode *i = inodeCreate(n, d);
     	if (!i) return -1;
     	free(i);
@@ -130,16 +125,14 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 	inodeSetFileSize(root, 0); // tamanho inicial 0 bytes
 	inodeSetRefCount(root, 1); // contador de referências inicial 1
 	inodeSetPermission(root, 0777);
-	// aloca o primeiro bloco de dados para o diretório raiz
-	if (inodeAddBlock(root, sb.nextFreeBlock) < 0) { free(root); return -1; }
-	sb.nextFreeBlock++; // próximo bloco livre após o bloco do diretório raiz
+	// O diretório raiz não recebe bloco na formatação: o primeiro link aloca o bloco 1
 
-	// NOTA: os setters precisam vir ANTES de inodeAddBlock, porque e ele quem
-	// salva o i-node no disco; se a alocacao viesse primeiro, o i-node seria
+	// NOTA: os setters precisam vir ANTES de inodeSave, porque e ele quem
+	// salva o i-node no disco; se o save viesse primeiro, o i-node seria
 	// persistido com atributos vazios e os setters seguintes ficariam so em
-	// memoria. O contador nextFreeBlock avanca depois que o bloco 1 e
-	// efetivamente entregue a raiz;
-
+	// memoria.
+	if (inodeSave(root) < 0) { free(root); return -1; }
+	free(root);
 
 	// Serialização e gravação do superbloco no setor 0 do disco
 	unsigned char sector[DISK_SECTORDATASIZE];   // 512 bytes
@@ -149,9 +142,8 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 	ul2char(sb.magic,           &sector[0]);
 	ul2char(sb.blockSize,       &sector[4]);
 	ul2char(sb.inodeSectors,    &sector[8]);
-	ul2char(sb.firstDataSector, &sector[12]);
-	ul2char(sb.numBlocks,       &sector[16]);
-	ul2char(sb.nextFreeBlock,   &sector[20]);
+	ul2char(sb.numBlocks,       &sector[12]);
+	ul2char(sb.nextFreeBlock,   &sector[16]);
 
 	if (diskWriteSector(d, 0, sector) < 0)
 		return -1;
@@ -177,37 +169,24 @@ int myFSxMount (Disk *d, int x) {
 		char2ul(&sector[0], &sb.magic);
 		char2ul(&sector[4], &sb.blockSize);
 		char2ul(&sector[8], &sb.inodeSectors);
-		char2ul(&sector[12], &sb.firstDataSector);
-		char2ul(&sector[16], &sb.numBlocks);
-		char2ul(&sector[20], &sb.nextFreeBlock);
+		char2ul(&sector[12], &sb.numBlocks);
+		char2ul(&sector[16], &sb.nextFreeBlock);
 
 		// verificações de consistência
 		if (sb.magic != MYFS_MAGIC)
 			return 0; // magic number inválido
-		if (sb.blockSize < 512 || sb.blockSize % 512 != 0)
-			return 0; // tamanho de bloco inválido
-		if (sb.inodeSectors < 1)
-			return 0; // número de setores de i-nodes inválido
-		if (sb.firstDataSector < 2 + sb.inodeSectors)
-			return 0; // primeiro setor de dados inválido
-		if (sb.numBlocks < 1)
-			return 0; // número de blocos inválido
 
 		mountedDisk = d;
-		fsMounted = 1;
 
 		return 1;
 	} else if (x == 0) {
 		// Desmontagem do MyFS
 		mountedDisk = NULL;
-		fsMounted = 0;
 
 		return 1;
 	} else {
 		return 0; // valor de x inválido
 	}
-
-	return 0;
 }
 
 //Funcao para abertura de um arquivo, a partir do caminho especificado
